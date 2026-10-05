@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from twilio.request_validator import RequestValidator
 
 from . import bot
@@ -95,8 +96,10 @@ async def twilio_webhook(request: Request, db: Session = Depends(get_db)):
 
     image_url = form_data.get("MediaUrl0") if num_media > 0 else None
 
-    response_text = bot.handle_incoming_message(
-        db, sender_number, body, image_url, message_sid
+    # El procesamiento (Gemini + DB) es sincrono y lento: va a un thread para
+    # no bloquear el event loop ni al resto de las requests.
+    response_text = await run_in_threadpool(
+        bot.handle_incoming_message, db, sender_number, body, image_url, message_sid
     )
 
     # Mensaje duplicado: se responde vacio para que Twilio no reintente.

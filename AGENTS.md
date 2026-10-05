@@ -38,6 +38,8 @@ No lint/typecheck/formatter config exists. Don't invent one.
 - Twilio signature validation is on by default; set `TWILIO_VALIDATE_SIGNATURE=false` for local/ngrok testing only.
 - Gemini model is lazily initialized (`get_model()`), so importing without a key is safe; tests monkeypatch `analyze_text_with_gemini` / `analyze_image_with_gemini` instead of hitting the API.
 - Model comes from `GEMINI_MODEL` (default `gemini-2.5-flash`); switching is `.env`-only. The pinned SDK `google-generativeai==0.8.3` is deprecated (EOL 30/11/2025) and cannot pass `thinking_config`, so 2.5 Flash's default "thinking" can't be disabled here. Cold calls can exceed Twilio's ~15s webhook timeout; `gemini-flash-lite-latest` / `gemini-3.5-flash-lite` answer in <1s. `get_model().list_models()` shows the real catalog.
+- Gemini calls pass `request_options={"timeout": GEMINI_TIMEOUT_SECONDS}` (default 12). If it times out the action is `ERROR` -> `MSG_ERROR`.
+- The webhook runs `handle_incoming_message` via `run_in_threadpool` so the event loop isn't blocked; keep that. Stock/store/idempotency writes are atomic (`UPDATE ... WHERE stock + delta >= 0`, `INSERT ... ON CONFLICT DO NOTHING`) to survive concurrent messages and Twilio retries. Postgres is the real target; tests use SQLite, which supports the same `ON CONFLICT` / `RETURNING` syntax.
 - The dev server is often run manually as `uvicorn app.main:app --host 127.0.0.1 --port 8000` **without `--reload`**, so code edits need a manual restart. ngrok forwards to port 8000; the Twilio sandbox webhook must point at the current ngrok URL + `/webhook`.
 
 ## Git

@@ -169,3 +169,20 @@ def test_truncate_reply():
     result = bot.truncate_reply(largo)
     assert len(result) <= bot.settings.MAX_REPLY_CHARS
     assert "recortada" in result
+
+
+def test_analyze_text_pasa_timeout(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        text = '{"accion": "SALUDO"}'
+
+    class FakeModel:
+        def generate_content(self, *args, **kwargs):
+            captured.update(kwargs)
+            return FakeResponse()
+
+    monkeypatch.setattr(bot, "get_model", lambda: FakeModel())
+    bot.analyze_text_with_gemini("hola")
+
+    assert captured["request_options"]["timeout"] == bot.settings.GEMINI_TIMEOUT_SECONDS

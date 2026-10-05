@@ -109,6 +109,9 @@ Extrae producto (nombre exacto del SKU) y cantidad del siguiente mensaje.
 
 Reglas:
 - Si el usuario menciona un producto sin cantidad explicita, asume 1.
+- Si el usuario indica una venta, resta o salida (vendi, saque, reste, descuente, salida): usa "motivo": "salida" con la cantidad.
+  Ejemplo: "vendi 2 termos" -> {"accion": "ACTUALIZAR", "producto": "termos", "cantidad": 2, "motivo": "salida"}
+  Ejemplo: "vendi 2 termos y 3 cocas" -> {"accion": "LOTE", "productos": [{"producto": "termos", "cantidad": 2, "motivo": "salida"}, {"producto": "cocas", "cantidad": 3, "motivo": "salida"}]}
 - Si hay UN solo producto: {"accion": "ACTUALIZAR", "producto": "Nombre Exacto", "cantidad": 1, "motivo": "entrada"}
 - Si hay VARIOS productos: {"accion": "LOTE", "productos": [{"producto": "Nombre", "cantidad": 1, "motivo": "entrada"}, {"producto": "Nombre 2", "cantidad": 3, "motivo": "entrada"}]}
 - Si el mensaje es ambiguo y no podes determinar el producto: {"accion": "RECHAZAR", "motivo": "No entendi el producto. Escribilo de nuevo con nombre y cantidad."}
@@ -152,6 +155,7 @@ def analyze_image_with_gemini(image_url: str) -> dict:
         result = get_model().generate_content(
             [PROMPT_IMAGEN, img],
             generation_config={"response_mime_type": "application/json"},
+            request_options={"timeout": settings.GEMINI_TIMEOUT_SECONDS},
         )
         return extract_json_from_text(result.text)
     except Exception as exc:  # noqa: BLE001
@@ -166,6 +170,7 @@ def analyze_text_with_gemini(text_msg: str) -> dict:
         result = get_model().generate_content(
             prompt,
             generation_config={"response_mime_type": "application/json"},
+            request_options={"timeout": settings.GEMINI_TIMEOUT_SECONDS},
         )
         return extract_json_from_text(result.text)
     except Exception as exc:  # noqa: BLE001
@@ -179,40 +184,46 @@ def analyze_text_with_gemini(text_msg: str) -> dict:
 
 
 def get_or_create_store(db: Session, phone_number: str) -> int:
-    """Busca o crea la tienda. El commit se hace al final del handler."""
-    query = text("SELECT id FROM stores WHERE phone_number = :num")
-    result = db.execute(query, {"num": phone_number}).fetchone()
-    if result:
-        return result[0]
+    """Busca o crea la tienda. El commit se hace al final del handler.
 
-    insert_query = text(
-        "INSERT INTO stores (phone_number) VALUES (:num) RETURNING id"
-    )
-    return db.execute(insert_query, {"num": phone_number}).scalar()
+    Insert con ON CONFLICT para tolerar dos mensajes simultaneos del mismo numero.
+    """
+    inserted = db.execute(
+        text(
+            "INSERT INTO stores (phone_number) VALUES (:num) "
+            "ON CONFLICT (phone_number) DO NOTHING RETURNING id"
+        ),
+        {"num": phone_number},
+    ).fetchone()
+    if inserted:
+        return inserted[0]
+
+    existing = db.execute(
+        text("SELECT id FROM stores WHERE phone_number = :num"),
+        {"num": phone_number},
+    ).fetchone()
+    return existing[0]
 
 
 def try_mark_processed(
     db: Session, message_sid: Optional[str], store_id: int, phone_number: str
 ) -> bool:
-    """Marca el mensaje como procesado. Devuelve False si ya estaba procesado."""
+    """Marca el mensaje como procesado. Devuelve False si ya estaba procesado.
+
+    ON CONFLICT evita el error de clave duplicada si Twilio reintenta en paralelo.
+    """
     if not message_sid:
         return True
 
-    exists = db.execute(
-        text("SELECT 1 FROM processed_messages WHERE message_sid = :sid"),
-        {"sid": message_sid},
-    ).fetchone()
-    if exists:
-        return False
-
-    db.execute(
+    inserted = db.execute(
         text(
             "INSERT INTO processed_messages (message_sid, store_id, phone_number) "
-            "VALUES (:sid, :store_id, :phone)"
+            "VALUES (:sid, :store_id, :phone) "
+            "ON CONFLICT (message_sid) DO NOTHING RETURNING id"
         ),
         {"sid": message_sid, "store_id": store_id, "phone": phone_number},
-    )
-    return True
+    ).fetchone()
+    return inserted is not None
 
 
 # ==========================================
@@ -238,34 +249,42 @@ def process_stock_update(
     qty_change = -qty if es_salida else qty
     normalized = normalize_name(prod_name)
 
-    prod_row = db.execute(
+    # Update atomico: aplica el delta solo si el resultado no queda negativo.
+    updated = db.execute(
         text(
-            "SELECT id, stock_quantity FROM products "
-            "WHERE store_id = :sid AND name_normalized = :name"
+            "UPDATE products SET stock_quantity = stock_quantity + :delta "
+            "WHERE store_id = :sid AND name_normalized = :name "
+            "AND stock_quantity + :delta >= 0 "
+            "RETURNING id"
         ),
-        {"sid": store_id, "name": normalized},
+        {"delta": qty_change, "sid": store_id, "name": normalized},
     ).fetchone()
 
-    if prod_row:
-        product_id = prod_row[0]
-        current_qty = prod_row[1]
-        new_qty = current_qty + qty_change
-        if new_qty < 0:
+    if updated is not None:
+        product_id = updated[0]
+    else:
+        existing = db.execute(
+            text(
+                "SELECT stock_quantity FROM products "
+                "WHERE store_id = :sid AND name_normalized = :name"
+            ),
+            {"sid": store_id, "name": normalized},
+        ).fetchone()
+        if existing:
             return (
                 f"No podes sacar {qty} de {prod_name}: "
-                f"solo hay {current_qty} en stock."
+                f"solo hay {existing[0]} en stock."
             )
-        db.execute(
-            text("UPDATE products SET stock_quantity = :qty WHERE id = :pid"),
-            {"qty": new_qty, "pid": product_id},
-        )
-    else:
         if qty_change < 0:
             return f"'{prod_name}' no existe en tu inventario."
+
+        # Primera carga: insert atomico. Si otro proceso lo creo primero,
+        # reintenta el update para no perder el movimiento.
         product_id = db.execute(
             text(
                 "INSERT INTO products (store_id, name, name_normalized, stock_quantity) "
-                "VALUES (:sid, :name, :normalized, :qty) RETURNING id"
+                "VALUES (:sid, :name, :normalized, :qty) "
+                "ON CONFLICT (store_id, name_normalized) DO NOTHING RETURNING id"
             ),
             {
                 "sid": store_id,
@@ -274,6 +293,14 @@ def process_stock_update(
                 "qty": qty_change,
             },
         ).scalar()
+        if product_id is None:
+            db.execute(
+                text(
+                    "UPDATE products SET stock_quantity = stock_quantity + :delta "
+                    "WHERE store_id = :sid AND name_normalized = :name"
+                ),
+                {"delta": qty_change, "sid": store_id, "name": normalized},
+            )
 
     db.execute(
         text(
