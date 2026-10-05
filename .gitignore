@@ -1,0 +1,31 @@
+# Entorno y secretos
+.env
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Base de datos local
+*.sqlite3
+*.db
+
+# Notas personales / credenciales (NO entregar)
+Superbase.txt
+*.gdoc
+Paso a paso bot.txt
+Proximos pedidos.txt
+Scrapper en Github.txt
+stocky_prompt_continuacion.txt
+
+# Sistema
+.DS_Store
+Thumbs.db

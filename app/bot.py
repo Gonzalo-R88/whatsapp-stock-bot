@@ -1,0 +1,410 @@
+"""Logica principal del bot de inventario (texto e imagen)."""
+
+import io
+import json
+import logging
+from typing import Optional
+
+import google.generativeai as genai
+import requests
+from PIL import Image
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+_model = None
+
+MSG_SIN_ACCION = "Solo puedo procesar ingresos o consultas de stock."
+MSG_SALUDO = (
+    "Hola! Soy Stocky, tu asistente de inventario.\n"
+    "Podes cargar stock ('cargue 5 cocas'), vender ('vendi 2 termos'), "
+    "consultar ('que tengo?') o mandarme una foto del producto.\n"
+    "En que te ayudo?"
+)
+MSG_AYUDA = (
+    "Soy Stocky y te ayudo a manejar tu inventario por WhatsApp.\n\n"
+    "- Cargar stock: 'cargue 5 cocas'\n"
+    "- Descontar por venta: 'vendi 2 termos'\n"
+    "- Consultar todo: 'que tengo?'\n"
+    "- Foto de un producto: la analizo y la cargo sola.\n\n"
+    "Escribime cuando quieras."
+)
+MSG_IGNORAR = (
+    "No entendi eso. Podes cargar stock ('cargue 5 cocas'), vender "
+    "('vendi 2 termos'), consultar ('que tengo?') o mandarme una foto del "
+    "producto."
+)
+MSG_ERROR = (
+    "No pude procesar eso ahora mismo. Intenta de nuevo en unos segundos."
+)
+
+
+def get_model():
+    """Inicializa Gemini de forma perezosa (no falla si no hay env en tests)."""
+    global _model
+    if _model is None:
+        genai.configure(api_key=settings.GEMINI_API_KEY)
+        _model = genai.GenerativeModel(settings.GEMINI_MODEL)
+    return _model
+
+
+# ==========================================
+# UTILIDADES
+# ==========================================
+
+
+def normalize_name(name: str) -> str:
+    """Normaliza el nombre de un producto para comparar sin duplicados."""
+    return " ".join(name.strip().lower().split())
+
+
+def truncate_reply(message: str, limit: Optional[int] = None) -> str:
+    """Recorta respuestas largas para no superar el limite de WhatsApp."""
+    limit = limit or settings.MAX_REPLY_CHARS
+    if len(message) <= limit:
+        return message
+    return message[: limit - 25] + "\n... (lista recortada)"
+
+
+def extract_json_from_text(text_content: str):
+    """Extrae el JSON de la respuesta de Gemini."""
+    try:
+        parsed = json.loads(text_content.strip())
+        if isinstance(parsed, list):
+            return {"accion": "LOTE", "productos": parsed}
+        return parsed
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error parseando JSON de la IA: %s", exc)
+        return {"accion": "ERROR"}
+
+
+# ==========================================
+# PROMPTS
+# ==========================================
+
+PROMPT_IMAGEN = """
+Eres un extractor de datos de inventario. No converses. Solo responde JSON.
+
+Analiza la imagen y extrae cada producto visible con su cantidad.
+
+Reglas:
+- Si un producto no tiene cantidad visible, asume 1.
+- Si hay UN solo producto: {"accion": "ACTUALIZAR", "producto": "Nombre Exacto", "cantidad": 1, "motivo": "entrada"}
+- Si hay VARIOS productos: {"accion": "LOTE", "productos": [{"producto": "Nombre", "cantidad": 1, "motivo": "entrada"}, {"producto": "Nombre 2", "cantidad": 3, "motivo": "entrada"}]}
+- Si la imagen es borrosa, ilegible o no podes identificar el producto con certeza: {"accion": "RECHAZAR", "motivo": "No pude identificar el producto. Envia una foto mas clara y de cerca."}
+- Si la imagen no tiene relacion con productos o inventario: {"accion": "IGNORAR"}
+- Si es una consulta de stock: {"accion": "CONSULTAR"}
+
+Nunca inventes datos. Si no estas seguro, usa RECHAZAR.
+"""
+
+PROMPT_TEXTO = """
+Eres un extractor de datos de inventario. No converses. Solo responde JSON.
+
+Extrae producto (nombre exacto del SKU) y cantidad del siguiente mensaje.
+
+Reglas:
+- Si el usuario menciona un producto sin cantidad explicita, asume 1.
+- Si hay UN solo producto: {"accion": "ACTUALIZAR", "producto": "Nombre Exacto", "cantidad": 1, "motivo": "entrada"}
+- Si hay VARIOS productos: {"accion": "LOTE", "productos": [{"producto": "Nombre", "cantidad": 1, "motivo": "entrada"}, {"producto": "Nombre 2", "cantidad": 3, "motivo": "entrada"}]}
+- Si el mensaje es ambiguo y no podes determinar el producto: {"accion": "RECHAZAR", "motivo": "No entendi el producto. Escribilo de nuevo con nombre y cantidad."}
+- Si el mensaje es SOLO un saludo (hola, buenas, buen dia): {"accion": "SALUDO"}
+- Si pregunta que haces, como usarte o pide ayuda: {"accion": "AYUDA"}
+- Si el mensaje es completamente irrelevante: {"accion": "IGNORAR"}
+- Si es una consulta de stock: {"accion": "CONSULTAR"}
+
+Prioridad: si el mensaje incluye un producto, prioriza la accion de inventario aunque empiece con un saludo (ej: "hola, cargue 5 cocas" es ACTUALIZAR, no SALUDO).
+
+Nunca inventes datos. Si no estas seguro, usa RECHAZAR.
+
+Mensaje: "{text_msg}"
+"""
+
+
+# ==========================================
+# PROCESAMIENTO CON GEMINI
+# ==========================================
+
+
+def analyze_image_with_gemini(image_url: str) -> dict:
+    """Descarga la imagen desde Twilio y la procesa con Gemini."""
+    try:
+        response = requests.get(
+            image_url,
+            timeout=settings.IMAGE_TIMEOUT_SECONDS,
+            stream=True,
+        )
+        response.raise_for_status()
+        image_bytes = response.raw.read(
+            settings.MAX_IMAGE_BYTES + 1, decode_content=True
+        )
+        if len(image_bytes) > settings.MAX_IMAGE_BYTES:
+            return {
+                "accion": "RECHAZAR",
+                "motivo": "La imagen es demasiado grande. Envia una foto mas liviana.",
+            }
+
+        img = Image.open(io.BytesIO(image_bytes))
+        result = get_model().generate_content(
+            [PROMPT_IMAGEN, img],
+            generation_config={"response_mime_type": "application/json"},
+        )
+        return extract_json_from_text(result.text)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error procesando imagen: %s", exc)
+        return {"accion": "ERROR"}
+
+
+def analyze_text_with_gemini(text_msg: str) -> dict:
+    """Procesa el mensaje de texto libre con Gemini."""
+    try:
+        prompt = PROMPT_TEXTO.replace("{text_msg}", text_msg)
+        result = get_model().generate_content(
+            prompt,
+            generation_config={"response_mime_type": "application/json"},
+        )
+        return extract_json_from_text(result.text)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error procesando texto: %s", exc)
+        return {"accion": "ERROR"}
+
+
+# ==========================================
+# STORE E IDEMPOTENCIA
+# ==========================================
+
+
+def get_or_create_store(db: Session, phone_number: str) -> int:
+    """Busca o crea la tienda. El commit se hace al final del handler."""
+    query = text("SELECT id FROM stores WHERE phone_number = :num")
+    result = db.execute(query, {"num": phone_number}).fetchone()
+    if result:
+        return result[0]
+
+    insert_query = text(
+        "INSERT INTO stores (phone_number) VALUES (:num) RETURNING id"
+    )
+    return db.execute(insert_query, {"num": phone_number}).scalar()
+
+
+def try_mark_processed(
+    db: Session, message_sid: Optional[str], store_id: int, phone_number: str
+) -> bool:
+    """Marca el mensaje como procesado. Devuelve False si ya estaba procesado."""
+    if not message_sid:
+        return True
+
+    exists = db.execute(
+        text("SELECT 1 FROM processed_messages WHERE message_sid = :sid"),
+        {"sid": message_sid},
+    ).fetchone()
+    if exists:
+        return False
+
+    db.execute(
+        text(
+            "INSERT INTO processed_messages (message_sid, store_id, phone_number) "
+            "VALUES (:sid, :store_id, :phone)"
+        ),
+        {"sid": message_sid, "store_id": store_id, "phone": phone_number},
+    )
+    return True
+
+
+# ==========================================
+# LOGICA DE ACTUALIZACION DE STOCK
+# ==========================================
+
+
+def process_stock_update(
+    db: Session, store_id: int, prod_name: str, qty, motivo: str
+) -> str:
+    """Procesa un update de stock individual. Retorna el mensaje de respuesta."""
+    if not prod_name or not prod_name.strip():
+        return "No pude identificar el producto."
+
+    try:
+        qty = abs(int(qty))
+    except (TypeError, ValueError):
+        qty = 1
+    if qty == 0:
+        qty = 1
+
+    es_salida = motivo == "salida"
+    qty_change = -qty if es_salida else qty
+    normalized = normalize_name(prod_name)
+
+    prod_row = db.execute(
+        text(
+            "SELECT id, stock_quantity FROM products "
+            "WHERE store_id = :sid AND name_normalized = :name"
+        ),
+        {"sid": store_id, "name": normalized},
+    ).fetchone()
+
+    if prod_row:
+        product_id = prod_row[0]
+        current_qty = prod_row[1]
+        new_qty = current_qty + qty_change
+        if new_qty < 0:
+            return (
+                f"No podes sacar {qty} de {prod_name}: "
+                f"solo hay {current_qty} en stock."
+            )
+        db.execute(
+            text("UPDATE products SET stock_quantity = :qty WHERE id = :pid"),
+            {"qty": new_qty, "pid": product_id},
+        )
+    else:
+        if qty_change < 0:
+            return f"'{prod_name}' no existe en tu inventario."
+        product_id = db.execute(
+            text(
+                "INSERT INTO products (store_id, name, name_normalized, stock_quantity) "
+                "VALUES (:sid, :name, :normalized, :qty) RETURNING id"
+            ),
+            {
+                "sid": store_id,
+                "name": prod_name,
+                "normalized": normalized,
+                "qty": qty_change,
+            },
+        ).scalar()
+
+    db.execute(
+        text(
+            "INSERT INTO stock_movements "
+            "(store_id, product_id, quantity_change, movement_type) "
+            "VALUES (:sid, :pid, :change, :mtype)"
+        ),
+        {
+            "sid": store_id,
+            "pid": product_id,
+            "change": qty_change,
+            "mtype": "entrada" if not es_salida else "salida",
+        },
+    )
+
+    emoji = "Registrado" if not es_salida else "Descontado"
+    return f"{emoji}: {qty} de {prod_name}"
+
+
+# ==========================================
+# HANDLER PRINCIPAL
+# ==========================================
+
+
+def handle_incoming_message(
+    db: Session,
+    sender_number: str,
+    text_message: str,
+    image_url: Optional[str] = None,
+    message_sid: Optional[str] = None,
+) -> str:
+    store_id = get_or_create_store(db, sender_number)
+
+    # Idempotencia: evitar procesar dos veces el mismo mensaje por reintentos.
+    if not try_mark_processed(db, message_sid, store_id, sender_number):
+        db.commit()
+        return ""
+
+    if image_url:
+        extracted = analyze_image_with_gemini(image_url)
+    elif text_message:
+        extracted = analyze_text_with_gemini(text_message)
+    else:
+        db.commit()
+        return MSG_SIN_ACCION
+
+    if isinstance(extracted, dict):
+        extracted_list = [extracted]
+    elif isinstance(extracted, list):
+        extracted_list = extracted
+    else:
+        logger.error("Formato inesperado de la IA: %s", type(extracted))
+        db.commit()
+        return MSG_ERROR
+
+    responses: list[str] = []
+
+    for item in extracted_list:
+        if not isinstance(item, dict):
+            continue
+        accion = item.get("accion")
+
+        if accion == "ACTUALIZAR":
+            responses.append(
+                process_stock_update(
+                    db,
+                    store_id,
+                    item.get("producto", ""),
+                    item.get("cantidad", 1),
+                    item.get("motivo", "entrada"),
+                )
+            )
+
+        elif accion == "LOTE":
+            for sub_item in item.get("productos", []):
+                if not isinstance(sub_item, dict):
+                    continue
+                responses.append(
+                    process_stock_update(
+                        db,
+                        store_id,
+                        sub_item.get("producto", ""),
+                        sub_item.get("cantidad", 1),
+                        sub_item.get("motivo", "entrada"),
+                    )
+                )
+
+        elif accion == "CONSULTAR":
+            products = db.execute(
+                text(
+                    "SELECT name, stock_quantity FROM products "
+                    "WHERE store_id = :sid ORDER BY name"
+                ),
+                {"sid": store_id},
+            ).fetchall()
+
+            if not products:
+                responses.append("Tu inventario esta vacio.")
+            else:
+                stock_list = "*Tu Inventario:*\n"
+                for prod in products:
+                    stock_list += f"- {prod[0]}: {prod[1]}\n"
+                responses.append(stock_list)
+
+        elif accion == "RECHAZAR":
+            responses.append(
+                item.get(
+                    "motivo",
+                    "No pude procesar eso. Intenta de nuevo con una foto mas clara "
+                    "o un mensaje mas especifico.",
+                )
+            )
+
+        elif accion == "SALUDO":
+            responses.append(MSG_SALUDO)
+
+        elif accion == "AYUDA":
+            responses.append(MSG_AYUDA)
+
+        elif accion == "IGNORAR":
+            responses.append(MSG_IGNORAR)
+
+        elif accion == "ERROR":
+            responses.append(MSG_ERROR)
+
+        else:
+            logger.warning("Accion no reconocida de la IA: %s", item)
+            responses.append(MSG_IGNORAR)
+
+    db.commit()
+
+    if not responses:
+        return MSG_ERROR
+    return truncate_reply("\n".join(responses))
