@@ -42,6 +42,10 @@ MSG_IGNORAR = (
 MSG_ERROR = (
     "No pude procesar eso ahora mismo. Intenta de nuevo en unos segundos."
 )
+MSG_MEDIA_NO_SOPORTADO = (
+    "Por ahora solo puedo leer texto, fotos y audios. "
+    "Mandame el producto escrito, en una foto o en un audio."
+)
 
 
 def get_model():
@@ -155,24 +159,42 @@ Nunca inventes datos. Si no estas seguro, usa RECHAZAR.
 Mensaje: "{text_msg}"
 """
 
+PROMPT_AUDIO = """
+Eres un asistente de inventario. Escucha el audio (en espanol) y responde SOLO JSON.
+
+Interpreta lo que dice el usuario y devolve la misma accion que usarias para texto:
+- Cargar stock: {"accion": "ACTUALIZAR", "producto": "Nombre", "cantidad": 1, "motivo": "entrada"}
+- Vender, restar o sacar stock: {"accion": "ACTUALIZAR", "producto": "Nombre", "cantidad": 1, "motivo": "salida"}
+- Varios productos: {"accion": "LOTE", "productos": [{"producto": "Nombre", "cantidad": 1, "motivo": "entrada"}]}
+- Consulta de stock: {"accion": "CONSULTAR"} (agrega "producto" si nombra uno)
+- Saludo: {"accion": "SALUDO"}
+- Pide ayuda: {"accion": "AYUDA"}
+- No se entiende, es ruido o no es de inventario: {"accion": "IGNORAR"}
+
+Nunca inventes datos. Si no estas seguro, usa IGNORAR.
+"""
+
 
 # ==========================================
 # PROCESAMIENTO CON GEMINI
 # ==========================================
 
 
+def _fetch_media_bytes(media_url: str) -> bytes:
+    """Descarga el adjunto desde Twilio, con timeout y tope de tamano."""
+    response = requests.get(
+        media_url,
+        timeout=settings.IMAGE_TIMEOUT_SECONDS,
+        stream=True,
+    )
+    response.raise_for_status()
+    return response.raw.read(settings.MAX_IMAGE_BYTES + 1, decode_content=True)
+
+
 def analyze_image_with_gemini(image_url: str) -> dict:
     """Descarga la imagen desde Twilio y la procesa con Gemini."""
     try:
-        response = requests.get(
-            image_url,
-            timeout=settings.IMAGE_TIMEOUT_SECONDS,
-            stream=True,
-        )
-        response.raise_for_status()
-        image_bytes = response.raw.read(
-            settings.MAX_IMAGE_BYTES + 1, decode_content=True
-        )
+        image_bytes = _fetch_media_bytes(image_url)
         if len(image_bytes) > settings.MAX_IMAGE_BYTES:
             return {
                 "accion": "RECHAZAR",
@@ -184,6 +206,25 @@ def analyze_image_with_gemini(image_url: str) -> dict:
         return extract_json_from_text(result.text)
     except Exception as exc:  # noqa: BLE001
         logger.error("Error procesando imagen: %s", exc)
+        return {"accion": "ERROR"}
+
+
+def analyze_audio_with_gemini(audio_url: str, mime_type: str) -> dict:
+    """Descarga el audio desde Twilio y lo procesa con Gemini (entrada nativa)."""
+    try:
+        audio_bytes = _fetch_media_bytes(audio_url)
+        if len(audio_bytes) > settings.MAX_IMAGE_BYTES:
+            return {
+                "accion": "RECHAZAR",
+                "motivo": "El audio es demasiado largo. Mandame uno mas corto.",
+            }
+
+        result = _generate_content(
+            [PROMPT_AUDIO, {"mime_type": mime_type, "data": audio_bytes}]
+        )
+        return extract_json_from_text(result.text)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Error procesando audio: %s", exc)
         return {"accion": "ERROR"}
 
 
@@ -349,8 +390,9 @@ def handle_incoming_message(
     db: Session,
     sender_number: str,
     text_message: str,
-    image_url: Optional[str] = None,
+    media_url: Optional[str] = None,
     message_sid: Optional[str] = None,
+    media_type: Optional[str] = None,
 ) -> str:
     store_id = get_or_create_store(db, sender_number)
 
@@ -359,8 +401,14 @@ def handle_incoming_message(
         db.commit()
         return ""
 
-    if image_url:
-        extracted = analyze_image_with_gemini(image_url)
+    if media_url:
+        if media_type and media_type.startswith("audio/"):
+            extracted = analyze_audio_with_gemini(media_url, media_type)
+        elif media_type and not media_type.startswith("image/"):
+            db.commit()
+            return MSG_MEDIA_NO_SOPORTADO
+        else:
+            extracted = analyze_image_with_gemini(media_url)
     elif text_message:
         extracted = analyze_text_with_gemini(text_message)
     else:

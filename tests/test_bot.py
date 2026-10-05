@@ -205,3 +205,69 @@ def test_cantidad_se_acota(db, monkeypatch):
         text("SELECT stock_quantity FROM products WHERE name_normalized = 'clavo'")
     ).scalar()
     assert stock == 1_000_000
+
+
+def test_audio_se_procesa(db, monkeypatch):
+    monkeypatch.setattr(
+        bot,
+        "analyze_audio_with_gemini",
+        lambda _url, _mime: {
+            "accion": "ACTUALIZAR",
+            "producto": "Yerba",
+            "cantidad": 2,
+            "motivo": "entrada",
+        },
+    )
+    reply = bot.handle_incoming_message(
+        db,
+        "+5491130",
+        "",
+        media_url="http://x/a.ogg",
+        message_sid="SM17",
+        media_type="audio/ogg",
+    )
+    assert "Yerba" in reply
+    assert db.execute(text("SELECT COUNT(*) FROM products")).scalar() == 1
+
+
+def test_imagen_se_procesa(db, monkeypatch):
+    monkeypatch.setattr(
+        bot,
+        "analyze_image_with_gemini",
+        lambda _url: {
+            "accion": "ACTUALIZAR",
+            "producto": "Foto",
+            "cantidad": 1,
+            "motivo": "entrada",
+        },
+    )
+    reply = bot.handle_incoming_message(
+        db,
+        "+5491132",
+        "",
+        media_url="http://x/f.jpg",
+        message_sid="SM19",
+        media_type="image/jpeg",
+    )
+    assert "Foto" in reply
+
+
+def test_media_no_soportada(db, monkeypatch):
+    called = {"n": 0}
+
+    def _boom(*_args, **_kwargs):
+        called["n"] += 1
+        return {"accion": "ACTUALIZAR", "producto": "X", "cantidad": 1}
+
+    monkeypatch.setattr(bot, "analyze_image_with_gemini", _boom)
+    monkeypatch.setattr(bot, "analyze_audio_with_gemini", _boom)
+    reply = bot.handle_incoming_message(
+        db,
+        "+5491131",
+        "",
+        media_url="http://x/doc.pdf",
+        message_sid="SM18",
+        media_type="application/pdf",
+    )
+    assert reply == bot.MSG_MEDIA_NO_SOPORTADO
+    assert called["n"] == 0
