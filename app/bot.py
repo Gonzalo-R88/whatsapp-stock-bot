@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import time
 from typing import Optional
 
 import google.generativeai as genai
@@ -50,6 +51,33 @@ def get_model():
         genai.configure(api_key=settings.GEMINI_API_KEY)
         _model = genai.GenerativeModel(settings.GEMINI_MODEL)
     return _model
+
+
+def _generate_content(content):
+    """Llama a Gemini con un presupuesto total de tiempo y un reintento.
+
+    Reparte GEMINI_TIMEOUT_SECONDS entre 2 intentos. Asi el primer mensaje
+    tras un arranque en frio (que suele dar 504) tiene una segunda chance sin
+    pasarse del limite de ~15s de Twilio.
+    """
+    attempts = 2
+    deadline = time.monotonic() + settings.GEMINI_TIMEOUT_SECONDS
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        per_attempt = remaining / (attempts - attempt)
+        try:
+            return get_model().generate_content(
+                content,
+                generation_config={"response_mime_type": "application/json"},
+                request_options={"timeout": max(1.0, per_attempt)},
+            )
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            logger.warning("Gemini intento %d fallo: %s", attempt + 1, exc)
+    raise last_exc or RuntimeError("Gemini sin intentos disponibles")
 
 
 # ==========================================
@@ -152,11 +180,7 @@ def analyze_image_with_gemini(image_url: str) -> dict:
             }
 
         img = Image.open(io.BytesIO(image_bytes))
-        result = get_model().generate_content(
-            [PROMPT_IMAGEN, img],
-            generation_config={"response_mime_type": "application/json"},
-            request_options={"timeout": settings.GEMINI_TIMEOUT_SECONDS},
-        )
+        result = _generate_content([PROMPT_IMAGEN, img])
         return extract_json_from_text(result.text)
     except Exception as exc:  # noqa: BLE001
         logger.error("Error procesando imagen: %s", exc)
@@ -167,11 +191,7 @@ def analyze_text_with_gemini(text_msg: str) -> dict:
     """Procesa el mensaje de texto libre con Gemini."""
     try:
         prompt = PROMPT_TEXTO.replace("{text_msg}", text_msg)
-        result = get_model().generate_content(
-            prompt,
-            generation_config={"response_mime_type": "application/json"},
-            request_options={"timeout": settings.GEMINI_TIMEOUT_SECONDS},
-        )
+        result = _generate_content(prompt)
         return extract_json_from_text(result.text)
     except Exception as exc:  # noqa: BLE001
         logger.error("Error procesando texto: %s", exc)
@@ -235,15 +255,15 @@ def process_stock_update(
     db: Session, store_id: int, prod_name: str, qty, motivo: str
 ) -> str:
     """Procesa un update de stock individual. Retorna el mensaje de respuesta."""
-    if not prod_name or not prod_name.strip():
+    if not isinstance(prod_name, str) or not prod_name.strip():
         return "No pude identificar el producto."
+    prod_name = prod_name.strip()[:255]
 
     try:
         qty = abs(int(qty))
     except (TypeError, ValueError):
         qty = 1
-    if qty == 0:
-        qty = 1
+    qty = min(max(qty, 1), 1_000_000)
 
     es_salida = motivo == "salida"
     qty_change = -qty if es_salida else qty
@@ -375,7 +395,7 @@ def handle_incoming_message(
             )
 
         elif accion == "LOTE":
-            for sub_item in item.get("productos", []):
+            for sub_item in item.get("productos") or []:
                 if not isinstance(sub_item, dict):
                     continue
                 responses.append(

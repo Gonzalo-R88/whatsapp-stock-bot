@@ -185,4 +185,23 @@ def test_analyze_text_pasa_timeout(monkeypatch):
     monkeypatch.setattr(bot, "get_model", lambda: FakeModel())
     bot.analyze_text_with_gemini("hola")
 
-    assert captured["request_options"]["timeout"] == bot.settings.GEMINI_TIMEOUT_SECONDS
+    timeout = captured["request_options"]["timeout"]
+    assert 0 < timeout <= bot.settings.GEMINI_TIMEOUT_SECONDS
+
+
+def test_producto_no_string_no_rompe(db, monkeypatch):
+    set_text(monkeypatch, {"accion": "ACTUALIZAR", "producto": 123, "cantidad": 1})
+    reply = bot.handle_incoming_message(db, "+5491120", "algo", message_sid="SM15")
+    assert "No pude identificar" in reply
+
+
+def test_cantidad_se_acota(db, monkeypatch):
+    set_text(
+        monkeypatch,
+        {"accion": "ACTUALIZAR", "producto": "Clavo", "cantidad": 10**12},
+    )
+    bot.handle_incoming_message(db, "+5491121", "clavos", message_sid="SM16")
+    stock = db.execute(
+        text("SELECT stock_quantity FROM products WHERE name_normalized = 'clavo'")
+    ).scalar()
+    assert stock == 1_000_000

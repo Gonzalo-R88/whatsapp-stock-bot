@@ -27,7 +27,7 @@ class Settings:
 
         # IA (Gemini)
         self.GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-        self.GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        self.GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest").strip()
         self.GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "12"))
 
         # Twilio / WhatsApp
