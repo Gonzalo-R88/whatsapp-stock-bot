@@ -124,6 +124,31 @@ def test_consultar_vacio(db, monkeypatch):
     assert "vacio" in reply.lower()
 
 
+def test_consultar_producto_puntual(db, monkeypatch):
+    set_text(
+        monkeypatch,
+        {"accion": "ACTUALIZAR", "producto": "Coca Cola", "cantidad": 7, "motivo": "entrada"},
+    )
+    bot.handle_incoming_message(db, "+5491140", "coca 7", message_sid="SM20")
+    set_text(
+        monkeypatch,
+        {"accion": "ACTUALIZAR", "producto": "Cerveza", "cantidad": 3, "motivo": "entrada"},
+    )
+    bot.handle_incoming_message(db, "+5491140", "cerveza 3", message_sid="SM21")
+
+    set_text(monkeypatch, {"accion": "CONSULTAR", "producto": "coca"})
+    reply = bot.handle_incoming_message(db, "+5491140", "cuantas cocas tengo?", message_sid="SM22")
+    assert "Coca Cola" in reply
+    assert "7" in reply
+    assert "Cerveza" not in reply
+
+
+def test_consultar_producto_inexistente(db, monkeypatch):
+    set_text(monkeypatch, {"accion": "CONSULTAR", "producto": "sprite"})
+    reply = bot.handle_incoming_message(db, "+5491141", "cuantas sprite?", message_sid="SM23")
+    assert "No encontre" in reply
+
+
 def test_idempotencia_no_duplica_stock(db, monkeypatch):
     set_text(
         monkeypatch,

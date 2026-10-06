@@ -150,7 +150,7 @@ Reglas:
 - Si el mensaje es SOLO un saludo (hola, buenas, buen dia): {"accion": "SALUDO"}
 - Si pregunta que haces, como usarte o pide ayuda: {"accion": "AYUDA"}
 - Si el mensaje es completamente irrelevante: {"accion": "IGNORAR"}
-- Si es una consulta de stock: {"accion": "CONSULTAR"}
+- Si es una consulta de stock: {"accion": "CONSULTAR"}. Si nombra un producto puntual, agrega "producto": "cuantas cocas tengo?" -> {"accion": "CONSULTAR", "producto": "cocas"}
 
 Prioridad: si el mensaje incluye un producto, prioriza la accion de inventario aunque empiece con un saludo (ej: "hola, cargue 5 cocas" es ACTUALIZAR, no SALUDO).
 
@@ -457,21 +457,41 @@ def handle_incoming_message(
                 )
 
         elif accion == "CONSULTAR":
-            products = db.execute(
-                text(
-                    "SELECT name, stock_quantity FROM products "
-                    "WHERE store_id = :sid ORDER BY name"
-                ),
-                {"sid": store_id},
-            ).fetchall()
-
-            if not products:
-                responses.append("Tu inventario esta vacio.")
+            consulta = item.get("producto")
+            if isinstance(consulta, str) and consulta.strip():
+                norm = normalize_name(consulta)
+                products = db.execute(
+                    text(
+                        "SELECT name, stock_quantity FROM products "
+                        "WHERE store_id = :sid AND name_normalized LIKE :pat "
+                        "ORDER BY name"
+                    ),
+                    {"sid": store_id, "pat": f"%{norm}%"},
+                ).fetchall()
+                if not products:
+                    responses.append(
+                        f"No encontre '{consulta}' en tu inventario."
+                    )
+                else:
+                    responses.append(
+                        "\n".join(f"{p[0]}: {p[1]}" for p in products)
+                    )
             else:
-                stock_list = "*Tu Inventario:*\n"
-                for prod in products:
-                    stock_list += f"- {prod[0]}: {prod[1]}\n"
-                responses.append(stock_list)
+                products = db.execute(
+                    text(
+                        "SELECT name, stock_quantity FROM products "
+                        "WHERE store_id = :sid ORDER BY name"
+                    ),
+                    {"sid": store_id},
+                ).fetchall()
+
+                if not products:
+                    responses.append("Tu inventario esta vacio.")
+                else:
+                    stock_list = "*Tu Inventario:*\n"
+                    for prod in products:
+                        stock_list += f"- {prod[0]}: {prod[1]}\n"
+                    responses.append(stock_list)
 
         elif accion == "RECHAZAR":
             responses.append(

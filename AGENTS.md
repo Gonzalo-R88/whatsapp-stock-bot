@@ -32,7 +32,7 @@ No lint/typecheck/formatter config exists. Don't invent one.
 
 - `app/main.py:41` is the FastAPI app; only routes are `/`, `/healthz`, POST `/webhook`.
 - `app/bot.py:301` `handle_incoming_message` is the core flow: store lookup -> idempotency -> Gemini -> stock update -> reply.
-- Gemini returns a JSON **action** (`accion`), not prose: `ACTUALIZAR`, `LOTE`, `CONSULTAR`, `RECHAZAR`, `SALUDO`, `AYUDA`, `IGNORAR`, `ERROR`. Adding an action means editing both prompts (`PROMPT_TEXTO`, `PROMPT_IMAGEN`) and the dispatch loop in the handler; unknown actions fall back to `MSG_IGNORAR`.
+- Gemini returns a JSON **action** (`accion`), not prose: `ACTUALIZAR`, `LOTE`, `CONSULTAR`, `RECHAZAR`, `SALUDO`, `AYUDA`, `IGNORAR`, `ERROR`. Adding an action means editing both prompts (`PROMPT_TEXTO`, `PROMPT_IMAGEN`) and the dispatch loop in the handler; unknown actions fall back to `MSG_IGNORAR`. `CONSULTAR` may carry `"producto"` to filter one item (LIKE on `name_normalized`); without it, lists everything.
 - Models in `app/models.py` only drive `Base.metadata` (test table creation + Alembic). Runtime DB access is **raw SQL via `text()`**, so schema changes need both a model edit and an Alembic migration.
 - Idempotency: `processed_messages` keyed by `MessageSid`; a duplicate returns `""`, which `main.py` turns into an empty `<Response/>` (200) so Twilio stops retrying. Do not "fix" this by replying.
 - Twilio signature validation is on by default; set `TWILIO_VALIDATE_SIGNATURE=false` for local/ngrok testing only.
